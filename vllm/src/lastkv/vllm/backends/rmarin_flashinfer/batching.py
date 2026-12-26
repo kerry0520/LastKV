@@ -193,9 +193,9 @@ def _build_chunk_aligned_scheduler_type() -> type[Any]:
                 ids = getattr(request, "prompt_token_ids", None)
                 if resume_enabled() and ids is not None:
                     boundary = RESUME_REGISTRY.register(
-                        request.request_id, ids, int(request.num_prompt_tokens)
+                        request.request_id, ids, int(request.num_prompt_tokens), cached_tokens=cached
                     )
-                if boundary and cached >= boundary:
+                if boundary:
                     keep = boundary // block_size
                     stale = self._evict_stale_tail(blocks, keep)
                     RESUME_REGISTRY.log(
@@ -203,12 +203,6 @@ def _build_chunk_aligned_scheduler_type() -> type[Any]:
                         cached=cached, num_prompt_tokens=int(request.num_prompt_tokens), evicted=stale,
                     )
                     return kv_cache_blocks_type(tuple(list(group[:keep]) for group in blocks.blocks)), boundary
-                if boundary:
-                    # a ring snapshot exists but vLLM holds no (or too few) cached
-                    # pages for the prefix (evicted, or the request bypasses the
-                    # prefix cache, e.g. prompt_logprobs): cold start
-                    RESUME_REGISTRY.cancel(request.request_id)
-                    RESUME_REGISTRY.log("cold", request_id=request.request_id, boundary=boundary, cached=cached)
                 return mgr.empty_kv_cache_blocks, 0
 
             mgr.get_computed_blocks = clamped

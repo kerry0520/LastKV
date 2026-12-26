@@ -85,12 +85,14 @@ class ResumeRegistry:
             return 0
         return ((num_prompt_tokens - 1) // size) * size
 
-    def register(self, request_id: str, prompt_ids: Any, num_prompt_tokens: int) -> int:
+    def register(
+        self, request_id: str, prompt_ids: Any, num_prompt_tokens: int, *, cached_tokens: int | None = None
+    ) -> int:
         """Reserve the best resumable snapshot for ``request_id`` (idempotent).
 
         Called when the request arrives (scheduler ``add_request``) so a waiting
         conversation turn holds its snapshot slot against cold requests, and
-        again at scheduling time, which then returns the same reservation.
+        again at scheduling time, when the cached prefix may require a shorter snapshot.
         """
 
         with self.lock:
@@ -103,11 +105,10 @@ class ResumeRegistry:
                     and snap.boundary == boundary
                     and self.reserved.get(slot) == request_id
                     and slot not in self.owners
+                    and (cached_tokens is None or boundary <= cached_tokens)
                 ):
                     return boundary
-                if self.reserved.get(slot) == request_id:
-                    self.reserved.pop(slot, None)
-                info.resume = None
+                self.cancel(request_id)
             if info is None:
                 ids = tuple(int(item) for item in prompt_ids)
                 info = _RequestInfo(
@@ -118,6 +119,9 @@ class ResumeRegistry:
                 self.requests[request_id] = info
                 self.stats["registered"] += 1
             chain = info.chain
+            limit = info.num_prompt_tokens - 1
+            if cached_tokens is not None:
+                limit = min(limit, cached_tokens)
             best: tuple[int, int] | None = None
             for slot, snap in self.snapshots.items():
                 if slot in self.owners:
@@ -126,7 +130,7 @@ class ResumeRegistry:
                 if holder is not None and holder != request_id:
                     continue
                 boundary = snap.boundary
-                if boundary <= 0 or boundary > info.num_prompt_tokens - 1:
+                if boundary <= 0 or boundary > limit:
                     continue
                 k = boundary // int(self.chunk_size or 1) - 1
                 if k < 0 or k >= len(chain) or chain[k] != snap.prefix_hash:
@@ -197,11 +201,12 @@ class ResumeRegistry:
         with self.lock:
             info = self.requests.get(request_id)
             if info is not None and info.resume is not None:
-                slot = info.resume[0]
+                slot, boundary = info.resume
                 if self.reserved.get(slot) == request_id:
                     self.reserved.pop(slot, None)
                 info.resume = None
                 self.stats["hits"] -= 1
+                self.stats["resumed_tokens"] -= boundary
 
     def forget(self, request_id: str) -> None:
         """Scheduler-side finish: free ownership immediately (the pool's own
